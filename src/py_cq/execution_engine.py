@@ -12,6 +12,9 @@ All functions are designed for reuse in data-processing pipelines
 where tool invocations may be expensive and should be avoided
 when a cached result already exists."""
 
+import functools
+import hashlib
+import json
 import logging
 import os
 import shlex
@@ -22,7 +25,6 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -30,6 +32,7 @@ from typing import Any, cast
 
 from diskcache import Cache, JSONDisk
 
+from py_cq.config import load_declared_excludes, load_pyproject
 from py_cq.context_hash import get_context_hash
 from py_cq.localtypes import RawResult, ToolConfig, ToolResult
 
@@ -39,8 +42,23 @@ _cache = Cache(
     Path.home() / ".cache" / "cq", size_limit=100 * 1024 * 1024, disk=JSONDisk
 )
 
-# Script that runs pytest in one process under coverage; see its docstring.
+# Script that runs pytest under coverage for the pytest and coverage tools; see its docstring.
 _PYTEST_SERIAL = str(Path(__file__).parent / "runners" / "pytest_serial.py")
+
+_run_locks: dict[str, threading.Lock] = {}
+_run_locks_guard = threading.Lock()
+
+
+def _run_lock(cache_key: str) -> threading.Lock:
+    """Return the lock that serialises runs of one command on one context."""
+    with _run_locks_guard:
+        return _run_locks.setdefault(cache_key, threading.Lock())
+
+
+@functools.cache
+def _uv_path() -> str | None:
+    """Return the uv executable, or None. ``shutil.which`` takes ~12 ms on Windows."""
+    return shutil.which("uv")
 
 
 def _find_project_root(path: Path) -> Path | None:
@@ -50,6 +68,28 @@ def _find_project_root(path: Path) -> Path | None:
         if (candidate / "pyproject.toml").exists():
             return candidate
     return None
+
+
+def _lock_cq_may_create(tool_configs: Collection[ToolConfig], path: str) -> Path | None:
+    """Return the target's ``uv.lock`` if a ``uv run`` in this run could create it.
+
+    Tools with ``run_in_target_env`` run through ``uv run --directory``, which
+    locks the target project. Returns ``None`` when the lockfile already exists
+    (it belongs to the project) or no tool runs through uv.
+    """
+    if not any(tc.run_in_target_env for tc in tool_configs) or not _uv_path():
+        return None
+    root = _find_project_root(Path(path).resolve())
+    if root is None or (root / "uv.lock").exists():
+        return None
+    return root / "uv.lock"
+
+
+def _remove_generated_lock(lock: Path | None) -> None:
+    """Delete a ``uv.lock`` that this run created, so the target is left as found."""
+    if lock is not None and lock.exists():
+        lock.unlink(missing_ok=True)
+        log.debug(f"removed {lock}: created by uv run, not by the project")
 
 
 def _absolutize_detail_paths(tr: ToolResult, project_path: str) -> None:
@@ -101,51 +141,75 @@ def _compute_scan_targets(
     root = Path(context_path).resolve()
     if not root.is_dir():
         return f'"{root}"'
-    excluded = set(scan_exclude_names) | {Path(e).name for e in (user_excludes or [])}
-    targets = [str(p) for p in sorted(root.iterdir()) if p.name not in excluded]
+    excluded = {(root / e).resolve() for e in (user_excludes or [])}
+    targets = [
+        str(p)
+        for p in sorted(root.iterdir())
+        if p.name not in scan_exclude_names and p.resolve() not in excluded
+    ]
     paths = targets if targets else [str(root)]
     return " ".join(f'"{p}"' for p in paths)
 
 
 def _build_exclude_str(
-    exclude_format: str, excludes: list[str], **extra_vars: str
+    exclude_format: str,
+    excludes: list[str],
+    base: Path | None = None,
+    **extra_vars: str,
 ) -> str:
-    """Builds an exclude string from a list of excludes and a format string."""
+    """Builds an exclude string from a list of excludes and a format string.
+
+    Relative excludes resolve against *base* (the directory the tool runs
+    in), falling back to the current directory. ``{dotted_path}`` is the
+    path with ``/`` replaced by ``.``, for regex-based flags that must match
+    both separators.
+    """
 
     if not exclude_format or not excludes:
         return ""
     parts = []
     for exc in excludes:
-        abs_posix_path = Path(exc).resolve().as_posix()
-        abs_native_path = str(Path(exc).resolve())
+        resolved = ((base or Path.cwd()) / exc).resolve()
         # shlex.quote prevents shell injection via exclude paths
         parts.append(
             exclude_format.format(
                 path=shlex.quote(exc),
-                abs_posix_path=shlex.quote(abs_posix_path),
-                abs_native_path=shlex.quote(abs_native_path),
+                abs_posix_path=shlex.quote(resolved.as_posix()),
+                abs_native_path=shlex.quote(str(resolved)),
+                dotted_path=shlex.quote(Path(exc).as_posix().replace("/", ".")),
                 **{k: shlex.quote(v) for k, v in extra_vars.items()},
             )
         )
     return "".join(parts)
 
 
-def _project_excludes(project_root: Path, table: str) -> str:
-    """Return ``,pat1,pat2`` from ``[tool.<table>] exclude`` in the project's pyproject.
-
-    A tool's CLI exclude flag replaces the exclude list in its own config, so
-    cq appends the project's patterns to its defaults instead. Patterns
-    containing a double quote are dropped; the list is double-quoted in the
-    command template.
-    """
+def _tool_table(project_root: Path, table: str) -> dict:
+    """Return ``[tool.<table>]`` from the project's pyproject, or {} if absent."""
     if not table:
-        return ""
-    try:
-        with (project_root / "pyproject.toml").open("rb") as f:
-            data = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError):
-        return ""
-    patterns = data.get("tool", {}).get(table, {}).get("exclude", [])
+        return {}
+    return load_pyproject(project_root).get("tool", {}).get(table, {})
+
+
+def _project_min_confidence(project_root: Path, table: str) -> int:
+    """Return ``[tool.<table>] min_confidence`` from the project's pyproject, or 61.
+
+    The CLI flag overrides the project's own setting, so cq passes the project's
+    value. The default 61 skips the 60% findings (unused functions, classes,
+    methods, variables, attributes), which are often used dynamically.
+    """
+    value = _tool_table(project_root, table).get("min_confidence", 61)
+    return value if isinstance(value, int) and 0 <= value <= 100 else 61
+
+
+def _project_excludes(project_root: Path, table: str, key: str = "exclude") -> str:
+    """Return ``,pat1,pat2`` from ``[tool.<table>] <key>`` in the project's pyproject.
+
+    A tool's CLI flag (``--exclude``, ``--ignore-names``) replaces the list in
+    its own config, so cq appends the project's patterns to its defaults
+    instead. Patterns containing a double quote are dropped; the list is
+    double-quoted in the command template.
+    """
+    patterns = _tool_table(project_root, table).get(key, [])
     if not isinstance(patterns, list):
         return ""
     return "".join(f",{p}" for p in patterns if isinstance(p, str) and '"' not in p)
@@ -270,7 +334,7 @@ def run_tool(
     run_env = None
     project_dir = ""
     if tool_config.run_in_target_env:
-        uv = shutil.which("uv")
+        uv = _uv_path()
         if uv:
             resolved = Path(context_path).resolve()
             if resolved.is_dir():
@@ -309,14 +373,22 @@ def run_tool(
     if not project_dir:
         project_dir = tool_cwd.as_posix()
     input_path_posix = Path(context_path).as_posix().rstrip("/")
+    if tool_config.use_declared_excludes:
+        excludes = list(
+            dict.fromkeys([*(excludes or []), *load_declared_excludes(tool_cwd)])
+        )
     exclude = _build_exclude_str(
         tool_config.exclude_format,
         excludes or [],
+        tool_cwd,
         input_path_posix=input_path_posix,
         abs_context_path_posix=abs_context_path_posix,
     )
-    scan_targets = _compute_scan_targets(
-        context_path, tool_config.scan_exclude_names, excludes
+    # Only bandit uses it, and enumerating the root is slow on Windows.
+    scan_targets = (
+        _compute_scan_targets(context_path, tool_config.scan_exclude_names, excludes)
+        if "{scan_targets}" in tool_config.command
+        else ""
     )
     # pytest ignores the project's testpaths when given a path, so pass none
     # when the target is the directory the tool runs in.
@@ -335,6 +407,12 @@ def run_tool(
         pytest_serial=_PYTEST_SERIAL,
         test_target=test_target,
         project_excludes=_project_excludes(tool_cwd, tool_config.project_exclude_table),
+        project_ignore_names=_project_excludes(
+            tool_cwd, tool_config.project_exclude_table, "ignore_names"
+        ),
+        project_min_confidence=_project_min_confidence(
+            tool_cwd, tool_config.project_exclude_table
+        ),
     )
     if precomputed_hash is not None:
         context_hash = precomputed_hash
@@ -344,62 +422,130 @@ def run_tool(
         context_hash = get_context_hash(context_path)
     cache_key = f"{tool_cwd}|{command}:{context_hash}"
 
-    t_cache0 = time.perf_counter()
-    cached = _cache.get(cache_key)
-    t_cache = time.perf_counter() - t_cache0
-    if cached is not None:
-        log.debug(
-            f"{tool_config.name}: [CACHE HIT] cache={t_cache * 1000:.1f}ms {command}"
-        )
-        return RawResult(**cast(dict[str, Any], cached))
+    # Tools whose commands are identical (pytest and coverage share one run)
+    # must not run it twice: the first takes the lock and runs, the others wait
+    # and then read its result from the cache.
+    with _run_lock(cache_key):
+        t_cache0 = time.perf_counter()
+        cached = _cache.get(cache_key)
+        t_cache = time.perf_counter() - t_cache0
+        if cached is not None:
+            log.debug(
+                f"{tool_config.name}: [CACHE HIT] cache={t_cache * 1000:.1f}ms {command}"
+            )
+            raw = RawResult(**cast(dict[str, Any], cached))
+            raw.tool_name = (
+                tool_config.name
+            )  # a shared run is cached under the first tool's name
+            return raw
 
-    # shell=True is required because commands use shell features (&&, |) and
-    # variable substitution ({python} expands to a compound uv command).
-    # All user-supplied values (context_path, excludes) are properly quoted
-    # via shlex.quote() to prevent injection - see _build_exclude_str and
-    # the uv command assembly above.
-    if run_env is None:
-        run_env = dict(os.environ)
-    _fd, coverage_tmp = tempfile.mkstemp(prefix=".coverage.cq.")
-    os.close(_fd)
-    run_env["COVERAGE_FILE"] = coverage_tmp
-    t_sub0 = time.perf_counter()
-    try:
-        stdout, stderr, return_code, cancelled = _run_command(
-            command, run_env, cancel_event, tool_cwd
-        )
-    finally:
-        Path(coverage_tmp).unlink(missing_ok=True)
-    t_sub = time.perf_counter() - t_sub0
-    if cancelled:
-        # A dependency (e.g. pytest) already failed, so this run is moot. Return
-        # an empty result - uncached, since it was terminated, not completed -
-        # and let the parser produce its skip/zero output.
+        # shell=True is required because commands use shell features (&&, |) and
+        # variable substitution ({python} expands to a compound uv command).
+        # All user-supplied values (context_path, excludes) are properly quoted
+        # via shlex.quote() to prevent injection - see _build_exclude_str and
+        # the uv command assembly above.
+        if run_env is None:
+            run_env = dict(os.environ)
+        _fd, coverage_tmp = tempfile.mkstemp(prefix=".coverage.cq.")
+        os.close(_fd)
+        run_env["COVERAGE_FILE"] = coverage_tmp
+        t_sub0 = time.perf_counter()
+        try:
+            stdout, stderr, return_code, cancelled = _run_command(
+                command, run_env, cancel_event, tool_cwd
+            )
+        finally:
+            # Parallel coverage leaves one data file per worker next to
+            # coverage_tmp; `coverage report` deletes them, but it doesn't run
+            # when the tests fail or the run is cancelled.
+            for data_file in Path(coverage_tmp).parent.glob(
+                f"{Path(coverage_tmp).name}*"
+            ):
+                data_file.unlink(missing_ok=True)
+        t_sub = time.perf_counter() - t_sub0
+        if cancelled:
+            # A dependency (e.g. pytest) already failed, so this run is moot. Return
+            # an empty result - uncached, since it was terminated, not completed -
+            # and let the parser produce its skip/zero output.
+            log.debug(
+                f"{tool_config.name}: [CANCELLED] {tool_config.skip_if} failed; terminated after {t_sub * 1000:.0f}ms"
+            )
+            return RawResult(tool_name=tool_config.name)
         log.debug(
-            f"{tool_config.name}: [CANCELLED] {tool_config.skip_if} failed; terminated after {t_sub * 1000:.0f}ms"
+            f"{tool_config.name}: [MISS] cache={t_cache * 1000:.1f}ms tool={t_sub * 1000:.0f}ms: {command}"
         )
-        return RawResult(tool_name=tool_config.name)
-    log.debug(
-        f"{tool_config.name}: [MISS] cache={t_cache * 1000:.1f}ms tool={t_sub * 1000:.0f}ms: {command}"
-    )
-    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    raw_result = RawResult(
-        tool_name=tool_config.name,
-        command=command,
-        stdout=stdout,
-        stderr=stderr,
-        return_code=return_code,
-        timestamp=timestamp,
-        project_path=project_dir,
-    )
-    if return_code != 0 and not stdout.strip():
-        # Failed without a report: the tool is missing from PATH or offline.
-        # Caching this would hide real results until the files change.
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        raw_result = RawResult(
+            tool_name=tool_config.name,
+            command=command,
+            stdout=stdout,
+            stderr=stderr,
+            return_code=return_code,
+            timestamp=timestamp,
+            project_path=project_dir,
+        )
+        if return_code != 0 and not stdout.strip():
+            # Failed without a report: the tool is missing from PATH or offline.
+            # Caching this would hide real results until the files change.
+            return raw_result
+        _cache.set(
+            cache_key, raw_result.to_dict(), expire=5 * 24 * 60 * 60, tag=project_tag
+        )
         return raw_result
-    _cache.set(
-        cache_key, raw_result.to_dict(), expire=5 * 24 * 60 * 60, tag=project_tag
+
+
+@functools.cache
+def _cq_code_digest() -> str:
+    """Return an md5 of cq's own source, so a parser change invalidates parsed results."""
+    h = hashlib.md5()  # nosec
+    for f in sorted(Path(__file__).parent.rglob("*.py")):
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _parse_cached(
+    tool_config: ToolConfig, raw_result: RawResult, context_hash: str, project_tag: str
+) -> ToolResult:
+    """Parse *raw_result*, reusing a cached ``ToolResult`` when nothing it depends on changed.
+
+    Some parsers read the target's sources (coverage, interrogate, vulture), so
+    the key includes the size+mtime *context_hash* as well as the raw output,
+    the parser config and cq's own code.
+    """
+    parser = tool_config.parser_class(tool_config.parser_config)
+    key_src = json.dumps(
+        [
+            raw_result.to_dict(),
+            tool_config.parser_config,
+            str(tool_config.parser_class),
+            _cq_code_digest(),
+            context_hash,
+        ],
+        sort_keys=True,
+        default=str,
     )
-    return raw_result
+    cache_key = f"parsed|{hashlib.md5(key_src.encode()).hexdigest()}"  # nosec
+    cached = _cache.get(cache_key)
+    if cached is not None:
+        return ToolResult(
+            metrics=cached["metrics"],
+            details=cached["details"],
+            raw=raw_result,
+            project_path=cached["project_path"],
+        )
+    tr = parser.parse(raw_result)
+    if type(tr) is ToolResult:
+        _cache.set(
+            cache_key,
+            {
+                "metrics": tr.metrics,
+                "details": tr.details,
+                "project_path": tr.project_path,
+            },
+            expire=5 * 24 * 60 * 60,
+            tag=project_tag,
+        )
+    return tr
 
 
 def run_tools(
@@ -452,7 +598,10 @@ def run_tools(
         >>> results = run_tools(configs, '/path/to/project', parallel=True)"""
     if not tool_configs:
         return []
+    generated_lock = _lock_cq_may_create(tool_configs, path)
     t_start = time.perf_counter()
+    # Fill the cache now: otherwise every worker thread hashes cq's source at once.
+    _cq_code_digest()
     t_hash0 = time.perf_counter()
     root = project_root or str(Path(path).resolve())
     shared_hash = get_context_hash(root)
@@ -469,7 +618,14 @@ def run_tools(
     norm_hash = shared_hash
     if any(tc.cache_invariant == "ast" for tc in tool_configs):
         t_norm0 = time.perf_counter()
-        norm_hash = get_context_hash(root, normalize=True)
+        # Per-root index of each file's (size, mtime, digest): only files
+        # changed since the last run are re-parsed.
+        index_key = f"norm_index|{root}"
+        index = cast(dict, _cache.get(index_key) or {})
+        before = dict(index)
+        norm_hash = get_context_hash(root, normalize=True, index=index)
+        if index != before:
+            _cache.set(index_key, index, expire=5 * 24 * 60 * 60, tag=root)
         log.debug(
             f"context_hash(ast): {(time.perf_counter() - t_norm0) * 1000:.1f}ms {norm_hash}"
         )
@@ -492,7 +648,7 @@ def run_tools(
             project_tag=root,
             **extra,
         )
-        tr = tool_config.parser_class(tool_config.parser_config).parse(raw_result)
+        tr = _parse_cached(tool_config, raw_result, shared_hash, root)
         _absolutize_detail_paths(tr, raw_result.project_path)
         tr.duration_s = time.perf_counter() - t0
         return tool_config.order, tr
@@ -531,6 +687,7 @@ def run_tools(
                     )
                 break
         log.info(f"cq run_tools elapsed: {time.perf_counter() - t_start:.2f}s")
+        _remove_generated_lock(generated_lock)
         return [tr for _, tr in sorted(prioritized)]
     configs_by_name = {tc.name: tc for tc in tool_configs}
 
@@ -586,4 +743,5 @@ def run_tools(
                 log.error(f"{tool_config.name} generated an exception: {exc}")
     per_tool = ", ".join(f"{name}={dur:.2f}s" for _, name, dur in sorted(timings))
     log.debug(f"run_tools elapsed: {time.perf_counter() - t_start:.2f}s [{per_tool}]")
+    _remove_generated_lock(generated_lock)
     return [tr for _, tr in sorted(prioritized)]

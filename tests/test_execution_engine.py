@@ -1,5 +1,6 @@
 """Tests for execution_engine."""
 
+import os
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -123,6 +124,51 @@ def test_run_tools_exception_is_logged():
         results = run_tools([cfg], ".")
     assert results == []
     mock_log.error.assert_called_once()
+
+
+def _lock_writing_run_tool(lock):
+    """Return a run_tool stub that writes *lock*, as ``uv run`` does in a target."""
+
+    def fake_run_tool(config, path, excludes=None, **kwargs):
+        """Write the lockfile and return an empty result."""
+        lock.write_text("generated")
+        return RawResult(tool_name=config.name, stdout="")
+
+    return fake_run_tool
+
+
+@pytest.mark.parametrize("early_exit", [False, True])
+def test_run_tools_removes_uv_lock_it_created(tmp_path, early_exit):
+    """A uv.lock that did not exist before the run is removed afterwards."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    lock = tmp_path / "uv.lock"
+    cfg = _fake_config()
+    cfg.run_in_target_env = True
+    with (
+        patch("py_cq.execution_engine.shutil.which", return_value="uv"),
+        patch(
+            "py_cq.execution_engine.run_tool", side_effect=_lock_writing_run_tool(lock)
+        ),
+    ):
+        run_tools([cfg], str(tmp_path), early_exit=early_exit)
+    assert not lock.exists()
+
+
+def test_run_tools_keeps_existing_uv_lock(tmp_path):
+    """A uv.lock the project already had is left in place."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    lock = tmp_path / "uv.lock"
+    lock.write_text("committed")
+    cfg = _fake_config()
+    cfg.run_in_target_env = True
+    with (
+        patch("py_cq.execution_engine.shutil.which", return_value="uv"),
+        patch(
+            "py_cq.execution_engine.run_tool", side_effect=_lock_writing_run_tool(lock)
+        ),
+    ):
+        run_tools([cfg], str(tmp_path))
+    assert lock.exists()
 
 
 def test_run_tools_empty():
@@ -966,3 +1012,144 @@ def test_run_tool_appends_project_tool_excludes(tmp_path):
         cfg.project_exclude_table = ""
         run_tool(cfg, str(tmp_path))
         assert mock_sub.call_args[0][0] == 'scan --exclude ".venv"'
+
+
+# --- declared excludes ---
+
+
+def test_build_exclude_str_resolves_against_base(tmp_path):
+    """Absolute exclude paths resolve against the project root, not cq's cwd."""
+    result = _build_exclude_str(
+        " -x {abs_posix_path} -y {dotted_path}", ["tests/data"], base=tmp_path
+    )
+    assert f" -x {(tmp_path / 'tests' / 'data').resolve().as_posix()}" in result
+    assert " -y tests.data" in result
+
+
+def test_compile_exclude_matches_whole_path_components(tmp_path):
+    """Excluding `build` skips build/ and src/build/, not src/rebuild/."""
+    import re
+
+    from py_cq.tool_registry import tool_registry
+
+    fmt = tool_registry["compile"].exclude_format
+    regex = _build_exclude_str(fmt, ["build"], base=tmp_path)
+    if os.name == "nt":  # cmd.exe keeps backslashes as they are
+        hits, misses = (
+            [r"C:\p\build\a.py", r"C:\p\src\build\a.py"],
+            [r"C:\p\rebuild\a.py"],
+        )
+    else:  # sh turns \\ into \ inside the command's double quotes
+        regex = regex.replace("\\\\", "\\")
+        hits, misses = ["build/a.py", "/p/src/build/a.py"], ["/p/rebuild/a.py"]
+    rx = re.compile(".*venv|\\.claude" + regex)
+    assert all(rx.search(p) for p in hits)
+    assert not any(rx.search(p) for p in [*misses, "/p/build_tools/a.py"])
+
+
+def _run_and_capture(cfg, path, excludes=None):
+    from py_cq.execution_engine import run_tool
+
+    mock_result = MagicMock(stdout="", stderr="", returncode=0)
+    mock_cache = MagicMock()
+    mock_cache.get = MagicMock(return_value=None)
+    with (
+        patch("py_cq.execution_engine._cache", mock_cache),
+        patch(
+            "py_cq.execution_engine.subprocess.run", return_value=mock_result
+        ) as mock_sub,
+    ):
+        run_tool(cfg, str(path), excludes=excludes)
+    return mock_sub.call_args[0][0]
+
+
+def test_run_tool_adds_declared_excludes_only_when_opted_in(tmp_path):
+    """Paths the project excludes from ruff/black reach tools that opt in."""
+    (tmp_path / "fixtures").mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\n[tool.ruff]\nexclude = ["fixtures"]\n'
+    )
+    cfg = ToolConfig(
+        name="t",
+        command="tool{exclude}",
+        parser_class=MagicMock,
+        order=1,
+        exclude_format=" --ignore {path}",
+        use_declared_excludes=True,
+    )
+    assert (
+        _run_and_capture(cfg, tmp_path, ["demo"])
+        == "tool --ignore demo --ignore fixtures"
+    )
+    cfg.use_declared_excludes = False
+    assert _run_and_capture(cfg, tmp_path, ["demo"]) == "tool --ignore demo"
+
+
+def test_scan_targets_keep_top_level_dir_named_like_nested_exclude(tmp_path):
+    """Excluding tests/data must not drop an unrelated top-level data/ directory."""
+    from py_cq.execution_engine import _compute_scan_targets
+
+    (tmp_path / "data").mkdir()
+    (tmp_path / "tests" / "data").mkdir(parents=True)
+    (tmp_path / "demo").mkdir()
+    targets = _compute_scan_targets(str(tmp_path), [], ["tests/data", "demo"])
+    assert f'"{tmp_path.resolve() / "data"}"' in targets
+    assert "demo" not in targets
+
+
+def test_run_tools_runs_a_shared_command_once():
+    """Tools with the same command (pytest and coverage) share one run."""
+    import threading
+    import time
+
+    from py_cq import execution_engine
+
+    calls = []
+
+    def fake_run(command, env, cancel_event, cwd):
+        calls.append(command)
+        time.sleep(0.2)  # long enough for both tools to be waiting at once
+        return "out", "", 0, False
+
+    a, b = _fake_config("a", 1), _fake_config("b", 2)
+    started = threading.Barrier(2)
+    real_run_tool = execution_engine.run_tool
+
+    def run_tool_together(*args, **kwargs):
+        started.wait()
+        return real_run_tool(*args, **kwargs)
+
+    with (
+        patch("py_cq.execution_engine._run_command", side_effect=fake_run),
+        patch("py_cq.execution_engine.run_tool", side_effect=run_tool_together),
+    ):
+        results = run_tools([a, b], ".")
+    assert calls == ["echo hi"]
+    assert [tr.raw.tool_name for tr in results] == ["a", "b"]
+    assert [tr.raw.stdout for tr in results] == ["out", "out"]
+
+
+def test_run_tool_removes_per_process_coverage_files(tmp_path):
+    """Worker data files next to COVERAGE_FILE are removed even when no report combined them."""
+    from pathlib import Path
+
+    from py_cq.execution_engine import run_tool
+
+    (tmp_path / "pyproject.toml").write_text("[project]\nname = 'p'\n")
+    make_worker_file = (
+        f'"{sys.executable}" -c "import os; '
+        "open(os.environ['COVERAGE_FILE'] + '.host.pid1.X', 'w').close(); "
+        "print(os.environ['COVERAGE_FILE'])\""
+    )
+    cfg = ToolConfig(
+        name="cov",
+        command=make_worker_file,
+        parser_class=MagicMock,
+        order=1,
+        warning_threshold=0.7,
+        error_threshold=0.5,
+    )
+    with _no_cache():
+        result = run_tool(cfg, str(tmp_path))
+    data_file = Path(result.stdout.strip())
+    assert not list(data_file.parent.glob(f"{data_file.name}*"))

@@ -117,7 +117,7 @@ cq check . -o score         # print score, exit 1 on errors
 | 13 | radon hal | Halstead volume / bug estimate |
 | 14 | ruff format | Formatting (fraction of files already formatted) |
 
-By default all tools run in parallel. With `-o llm`, tools run in this order and `cq` stops at the first tool that fails, since later results are not needed to pick the top issue. `coverage` starts alongside `pytest` and is cancelled if `pytest` fails, scoring `0%` without a second test run.
+By default all tools run in parallel. With `-o llm`, tools run in this order and `cq` stops at the first tool that fails, since later results are not needed to pick the top issue. `pytest` and `coverage` share one test run under coverage, so the suite runs once.
 
 Tool output is cached with diskcache, so re-runs on unchanged files are fast. The cache stays under 100 MB, keeps entries for up to 5 days, and is stored as JSON (cq never writes pickles).
 
@@ -127,7 +127,7 @@ Tool output is cached with diskcache, so re-runs on unchanged files are fast. Th
 
 `uv audit` checks the versions pinned in `uv.lock` against the OSV advisory database. It needs `uv` on the `PATH`, a `uv.lock` and network access; when any is missing the tool is skipped with a warning instead of failing. Only advisories that have a fix version are reported, since those are the ones an upgrade resolves. Results are cached like every other tool, so an advisory published after a run shows up when the project changes or the cache entry expires.
 
-`vulture` runs at `--min-confidence 60`, the level at which it reports unused functions, classes, methods and variables. It cannot see dynamic use, so common framework decorators (`@app.command`, `@app.route`, `@pytest.fixture`, validators and similar) are ignored. For anything else that is used but never referenced by name, such as public API, add it to `ignore_names` under `[tool.vulture]` in your `pyproject.toml`.
+`vulture` runs at `--min-confidence 61`, which reports unused imports, unused arguments and unreachable code. Set `min_confidence = 60` under `[tool.vulture]` in your `pyproject.toml` to also report unused functions, classes, methods and variables; vulture gives those 60% because it cannot be sure, so expect false positives. It cannot see dynamic use, so common framework decorators (`@app.command`, `@app.route`, `@pytest.fixture`, validators and similar) are ignored. For anything else that is used but never referenced by name, such as public API, add it to `ignore_names` under `[tool.vulture]` in your `pyproject.toml`.
 
 ## Configuration
 
@@ -204,8 +204,8 @@ Then run `/cq-fix` in Claude Code. The `` !`...` `` line runs `cq` when the comm
 Add `cq` as a quality gate to a workflow:
 
 ```yaml
-- uses: actions/checkout@v4
-- uses: rhiza-fr/py-cq@v0.4.2
+- uses: actions/checkout@v7
+- uses: rhiza-fr/py-cq@v0.5.0
 ```
 
 The step fails when any tool falls below its error threshold. The job summary shows the score table and, on failure, up to 3 issues from the first failing tool, with the code around each one.
@@ -217,7 +217,7 @@ Inputs, all optional:
 | `path` | `.` | Project directory or file to check |
 | `limit` | `3` | Number of issues to show on failure |
 | `args` | | Extra `cq check` arguments, for example `--skip coverage` |
-| `package` | `python-code-quality` | What `uv tool install` installs, for example `python-code-quality==0.4.2` |
+| `package` | `python-code-quality` | What `uv tool install` installs, for example `python-code-quality==0.5.0` |
 | `kingfisher` | `true` | Install Kingfisher so the secret scan runs |
 
 The action installs `uv` if the runner does not have it. It also works on Gitea Actions, which does not display the job summary; the table and issues are printed to the log as well.
@@ -228,7 +228,7 @@ Add to your `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/rhiza-fr/py-cq
-  rev: v0.4.2
+  rev: v0.5.0
   hooks:
     - id: cq
 ```

@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased]
+
+## [0.5.0] - 2026-12-10
+
+### Fixed
+
+- `-o llm` and `-o llm-json` now report the worst function for `radon-cc`, the worst file for `radon-mi` and the worst file or function for `radon-hal`. They took the first file in radon's output, so `radon-cc` could report a rank A helper as "too complex" while a rank D function went unreported. `radon-cc` no longer reports rank A functions at all.
+- `CQ.is_fixed` (and `cq is-fixed`) now agrees with `check_llm_json`. It re-ran the tool with cq's built-in thresholds and no excludes, ignoring the project's `[tool.cq]` thresholds, excludes and user-defined tools, so a `radon-cc` issue under `warning = 0.97` read as fixed while still reported. It now uses the fingerprint project's config, re-checks the scope `check_llm_json` used for file- and project-level fingerprints, and reports a pytest-style file fingerprint as fixed once that file no longer fails, even when another file does.
+- `vulture` no longer reports an unused method parameter that the base method also has, such as `record` in a `logging.Handler.emit` override or `call` in an override of a library hook. An override must accept it. Parameters of stub methods (body only `...`, `pass`, a docstring or `raise NotImplementedError`, as in abstract and Protocol methods) and of `@overload` variants are no longer reported either. Base classes from the project and from its installed libraries are resolved without importing them, with `pysym` (now part of cq) run under the target's `.venv` interpreter.
+- `ty` import errors in `-o llm` now say why the import fails. cq looks the module up in the target's environment and reports whether it is missing (with similar module names) or present without that name or submodule (with similar names), or whether ty is searching a different environment. The hint also covers ty 1.x's `import-not-found` and `missing-module-member` rules. It had only matched `unresolved-import`, so ty 1.x import errors got no hint at all.
+- `ty` call errors in `-o llm` (`invalid-argument-type`, `missing-argument`, `unknown-argument`, `too-many-positional-arguments`, `no-matching-overload`, `parameter-already-assigned`) now include ty's own notes on the callee: where it is defined, the parameter, and every overload, for library functions as well as the project's own. cq runs ty a second time with full output to get them, and only for the issue it reports.
+- `compile` runs under the target project's Python and recompiles every file. It ran under cq's own interpreter, so syntax that is valid on the target's version (PEP 758 `except A, B:` on 3.14) was reported as a syntax error. It also counted only the files it recompiled, so the score depended on which `.pyc` files were fresh: the same commit could score 0.754, 0.778 or 0.059.
+- A missing `kingfisher` is reported once per process instead of on every check, so callers that check repeatedly no longer log it about ten times a run.
+- `-o llm` no longer crashes with `IndexError` when the source excerpt ends before the error line (a file shorter than the reported line, or a context count too small to reach it). The message is shown without source context.
+- `uv-audit` explains vulnerable versions that `uv.lock` pins only for some environments, such as an old release kept for older Pythons because the fixed release dropped them. `uv lock --upgrade-package` cannot remove such a pin, so the message now points at `requires-python` instead.
+- `vulture` now honours the project's `[tool.vulture] min_confidence`. cq passed `--min-confidence 60` on the command line, which overrides the project's setting, so changing it had no effect.
+
+### Changed
+
+- **cq now runs ruff 0.17** (`ruff>=0.17.4,<0.18`, was `<0.17`). ruff's rules and their defaults change between minor versions, so `ruff` and `ruff-format` scores can change without any change to your code.
+- The `pytest` and `coverage` tools now share one test run instead of running the suite twice. Both run pytest under coverage with the same command, and `run_tool` runs identical commands once: the second tool waits for the first and reads its result from the cache. `--only pytest` therefore also pays coverage's overhead.
+- `coverage` now measures pytest-xdist workers instead of forcing the tests into one process. With coverage 7.10 or later, the runner passes the current coverage settings to the workers (`COVERAGE_PROCESS_CONFIG`), and `coverage report` combines their data files. Older coverage versions still get `-n 0`. Together with the shared run, `cq check` on this repo drops from 38 s to about 26 s at the same 93% coverage.
+- Cached runs of `cq check` take 0.12 s instead of 0.42 s on this repo. Bandit's scan targets are now computed only for commands that use them, and the parsed-result cache's digest of cq's source is computed once rather than in every worker thread. `uv` is looked up on PATH once per process, and each version of the target's `pyproject.toml` is parsed once instead of three or four times per tool.
+- `pytest` now reads per-test results from pytest-xdist's verbose output (`[gw0] [ 5%] PASSED tests/...`). It used to fall back to the summary line, which lost the failing test's name and failure output.
+- **`vulture` now runs at `--min-confidence 61` by default.** At 60 it reported every function, class, method and variable it could not see referenced by name, so hook overrides, plugin entry points and fixtures were false positives. The default now reports unused imports, unused arguments and unreachable code. Set `min_confidence = 60` under `[tool.vulture]` to get the old behaviour.
+- Static analysers now skip paths the project excludes from its own `ruff` and `black` runs (plain existing paths only; mypy excludes are ignored). Opt-in per tool via `use_declared_excludes`; pytest, coverage, kingfisher and uv-audit do not use them. On black this removes 2,088 dead-code findings in `tests/data` and the radon-mi/bandit timeout on `profiling/`.
+- `bandit` excludes: `--exclude` is single-valued, so only the last path applied, and quoted Windows paths never matched. bandit now gets one comma-separated list including its defaults. Nested excludes no longer drop a top-level directory with the same name, relative excludes resolve against the project root, and radon accepts excludes.
+- `vulture` no longer reports names that frameworks call by convention: asv benchmark methods (`time_*`, `peakmem_*`, `track_*`, `param_names`), pytest test methods without an underscore, `pytestmark` and conftest hooks, unittest `setUp`/`tearDown`, alembic migration hooks and metadata, and Sphinx `conf.py` settings. The project's own `[tool.vulture] ignore_names` are appended, since the CLI flag replaces them.
+- cq no longer leaves a `uv.lock` behind in a target project that had none. Tools that run through `uv run --directory` create one; cq now deletes it after the run, and keeps a lockfile the project already had.
+
 ## [0.4.2] - 2026-11-16
 
 ### Added

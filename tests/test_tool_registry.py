@@ -48,3 +48,47 @@ def test_load_tool_configs_idempotent():
     for key in r1:
         assert r1[key].command == r2[key].command
         assert r1[key].order == r2[key].order
+
+
+def test_bandit_uses_one_exclude_flag():
+    """bandit's --exclude is single-valued: repeating it keeps only the last path."""
+    tc = tool_registry["bandit"]
+    assert tc.command.count("--exclude") == 1
+    assert "--exclude" not in tc.exclude_format
+
+
+def test_declared_excludes_opt_in():
+    """Static analysers honour project excludes; tests and secret scanning do not."""
+    for name in (
+        "compile",
+        "ruff",
+        "ty",
+        "bandit",
+        "vulture",
+        "interrogate",
+        "radon-cc",
+        "radon-mi",
+        "radon-hal",
+        "ruff-format",
+    ):
+        tc = tool_registry[name]
+        assert tc.use_declared_excludes, name
+        assert "{exclude}" in tc.command and tc.exclude_format, name
+    for name in ("pytest", "coverage", "kingfisher", "uv-audit"):
+        assert not tool_registry[name].use_declared_excludes, name
+
+
+def test_pytest_and_coverage_share_one_run():
+    """Identical commands and deps let run_tool run the test suite once for both tools."""
+    pytest_cfg, coverage_cfg = tool_registry["pytest"], tool_registry["coverage"]
+    assert pytest_cfg.command == coverage_cfg.command
+    assert pytest_cfg.extra_deps == coverage_cfg.extra_deps
+    assert pytest_cfg.cache_invariant == coverage_cfg.cache_invariant
+
+
+def test_compile_uses_project_python_and_recompiles():
+    """compile runs under the target's Python (syntax is version-dependent) and with -f,
+    so the failure ratio does not depend on which .pyc files are already fresh."""
+    tc = tool_registry["compile"]
+    assert tc.run_in_target_env
+    assert " -f " in tc.command
