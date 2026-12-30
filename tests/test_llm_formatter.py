@@ -751,30 +751,59 @@ def _ruff_registry_and_tr():
     return {"ruff": config}, CombinedToolResults(path=".", tool_results=[tr])
 
 
-def test_format_for_llm_json_has_id_and_file():
+def test_format_for_llm_json_shape():
     registry, combined = _ruff_registry_and_tr()
-    result = format_for_llm_json(registry, combined)
-    assert result["id"] == "ruff::::src/foo.py::42::E501"
-    assert result["file"] == "src/foo.py"
-    assert result["project"] is None
-    assert set(result.keys()) == {"id", "file", "project", "message"}
-    assert "E501" in result["message"]
+    assert format_for_llm_json(registry, combined) == [
+        {
+            "id": "ruff::::src/foo.py::42::E501",
+            "tool": "ruff",
+            "file": "src/foo.py",
+            "line": 42,
+            "code": "E501",
+            "title": "line too long",
+            "message": format_for_llm(registry, combined),
+        }
+    ]
 
 
-def test_format_for_llm_json_message_matches_llm():
+def test_format_for_llm_json_one_entry_per_issue():
     registry, combined = _ruff_registry_and_tr()
-    result = format_for_llm_json(registry, combined)
-    llm = format_for_llm(registry, combined)
-    assert result["message"] == llm
+    combined.tool_results[0].details["src/bar.py"] = [
+        {"line": 7, "code": "F401", "message": "unused import"}
+    ]
+    issues = format_for_llm_json(registry, combined, limit=10)
+    assert [(i["file"], i["line"], i["code"]) for i in issues] == [
+        ("src/foo.py", 42, "E501"),
+        ("src/bar.py", 7, "F401"),
+    ]
+    assert "E501" not in issues[1]["message"]
+    assert len(format_for_llm_json(registry, combined, limit=1)) == 1
 
 
 def test_format_for_llm_json_no_issues():
     registry = make_registry(make_config("ruff", 3))
     combined = make_combined([make_tr("ruff", 1.0)])
-    result = format_for_llm_json(registry, combined)
-    assert result["id"] is None
-    assert result["file"] is None
-    assert "No issues found" in result["message"]
+    assert format_for_llm_json(registry, combined) == []
+
+
+def test_format_for_llm_json_radon_mi_file_and_id(tmp_path):
+    registry = make_registry(make_config("radon-mi", 3))
+    file = (tmp_path / "src/foo.py").as_posix()
+    combined = make_combined(
+        [make_tr("radon-mi", 0.4, {file: {"mi": 0.4, "rank": "C"}})]
+    )
+    issues = format_for_llm_json(registry, combined, project_root=tmp_path)
+    assert issues[0]["file"] == "src/foo.py"
+    root = tmp_path.resolve().as_posix()
+    assert issues[0]["id"] == f"radon-mi::{root}::src/foo.py"
+
+
+def test_format_for_llm_json_pytest_without_line():
+    registry, combined = _pytest_combined({"test_a": "FAILED", "test_b": "FAILED"})
+    issues = format_for_llm_json(registry, combined, limit=5)
+    assert [i["code"] for i in issues] == ["test_a", "test_b"]
+    assert issues[0]["line"] is None
+    assert issues[0]["title"] == "`tests/test_core.py::test_a` - test **FAILED**"
 
 
 # --- worst entry across files (dict details) ---
@@ -839,3 +868,106 @@ def test_radon_hal_reports_worst_function_not_worst_file_total():
     )
     assert "src/b.py" in msg
     assert "big" in msg
+
+
+# --- pytest: one issue per failing test ---
+
+
+def _pytest_combined(tests: dict[str, str]):
+    config = ToolConfig(name="pytest", command="", parser_class=PytestParser, order=7)
+    tr = ToolResult(
+        metrics={"tests": 0.5},
+        details={"tests/test_core.py": tests},
+        raw=RawResult(tool_name="pytest"),
+    )
+    return {"pytest": config}, CombinedToolResults(path=".", tool_results=[tr])
+
+
+def test_pytest_limit_details_every_failing_test_in_a_file():
+    registry, combined = _pytest_combined(
+        {"test_a": "FAILED", "test_ok": "PASSED", "test_b": "FAILED"}
+    )
+    msg = format_for_llm(registry, combined, limit=5)
+    assert "tests/test_core.py::test_a" in msg
+    assert "tests/test_core.py::test_b" in msg
+    assert "Please fix these 2 issues." in msg
+    assert "not shown" not in msg
+
+
+def test_pytest_limit_one_lists_the_other_failing_tests():
+    registry, combined = _pytest_combined(
+        {"test_a": "FAILED", "test_b": "FAILED", "test_c": "ERROR"}
+    )
+    msg = format_for_llm(registry, combined)
+    assert "2 more failing test(s), not shown (use `--limit 3` for details)" in msg
+    assert "- `tests/test_core.py::test_b`" in msg
+    assert "- `tests/test_core.py::test_c`" in msg
+
+
+def test_pytest_json_ids_one_per_test():
+    registry, combined = _pytest_combined(
+        {"TestX::test_a": "FAILED", "test_b": "FAILED"}
+    )
+    result = format_for_llm_json(registry, combined, limit=5)
+    assert [i["id"] for i in result] == [
+        "pytest::::tests/test_core.py::::TestX.test_a",
+        "pytest::::tests/test_core.py::::test_b",
+    ]
+
+
+def test_pytest_error_status_is_reported():
+    tr = make_tr("pytest", 0.0, {"tests/test_foo.py": {"test_bar": "ERROR"}})
+    assert "test **ERROR**" in PytestParser().format_llm_message(tr)
+
+
+# --- min_severity ---
+
+
+@pytest.mark.parametrize(
+    "min_severity,expected",
+    [("error", 0.5), ("warning", 0.7), ("all", 1.0)],
+)
+def test_report_threshold(min_severity, expected):
+    """report_threshold maps each min_severity to the score below which issues are reported."""
+    assert make_config("tool", 1).report_threshold(min_severity) == expected
+
+
+def test_min_severity_warning_ignores_ok_tool():
+    """By default a tool at or above its warning threshold is not reported."""
+    registry = make_registry(make_config("ruff", 3))
+    combined = make_combined([make_tr("ruff", 0.9)])
+    assert "No issues found" in format_for_llm(registry, combined)
+
+
+def test_min_severity_all_reports_ok_tool():
+    """min_severity="all" reports a tool that passes its warning threshold but is below 1.0."""
+    registry = make_registry(make_config("ruff", 3))
+    combined = make_combined([make_tr("ruff", 0.9)])
+    result = format_for_llm(registry, combined, min_severity="all")
+    assert "0.900" in result
+    assert "No issues found" not in result
+
+
+def test_min_severity_all_skips_perfect_tool():
+    """min_severity="all" still treats a perfect score as clean."""
+    registry = make_registry(make_config("ruff", 3))
+    combined = make_combined([make_tr("ruff", 1.0)])
+    assert "No issues found" in format_for_llm(registry, combined, min_severity="all")
+
+
+def test_min_severity_all_keeps_severity_ranking():
+    """Under "all", a warning-tier tool still beats an earlier ok-tier tool."""
+    registry = make_registry(make_config("compile", 1), make_config("ruff", 3))
+    combined = make_combined([make_tr("compile", 0.9), make_tr("ruff", 0.6)])
+    result = format_for_llm(registry, combined, min_severity="all")
+    assert "0.600" in result
+    assert "0.900" not in result
+
+
+def test_min_severity_error_ignores_warning_tool():
+    """min_severity="error" reports only tools below their error threshold."""
+    registry = make_registry(make_config("ruff", 3))
+    combined = make_combined([make_tr("ruff", 0.6)])
+    assert "No issues found" in format_for_llm(registry, combined, min_severity="error")
+    result = format_for_llm_json(registry, combined, min_severity="error")
+    assert result == []
